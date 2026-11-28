@@ -5,6 +5,11 @@ const { Pool } = require("pg");
 const app = express();
 app.use(express.json());
 
+app.use((req, res, next) => {
+  res.set("X-Served-By", process.env.APP_NAME || "local");
+  next();
+});
+
 const pool = new Pool({
   connectionString:
     process.env.DATABASE_URL ||
@@ -12,12 +17,16 @@ const pool = new Pool({
 });
 
 async function init() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS urls (
-      code TEXT PRIMARY KEY,
-      long_url TEXT NOT NULL
-    )
-  `);
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS urls (
+        code TEXT PRIMARY KEY,
+        long_url TEXT NOT NULL
+      )
+    `);
+  } catch (err) {
+    if (err.code !== "23505") throw err; // someone else created it at the same instant, fine
+  }
 }
 
 // WRITE
