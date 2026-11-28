@@ -12,25 +12,35 @@ services:
       timeout: 3s
       retries: 15
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
   app1:
     build: .
     restart: unless-stopped
     environment:
       DATABASE_URL: postgres://postgres:secret@db:5432/shortener
+      REDIS_URL: redis://redis:6379
       APP_NAME: app1
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_started
 
   app2:
     build: .
     restart: unless-stopped
     environment:
       DATABASE_URL: postgres://postgres:secret@db:5432/shortener
+      REDIS_URL: redis://redis:6379
       APP_NAME: app2
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_started
 
   nginx:
     image: nginx:1.27-alpine

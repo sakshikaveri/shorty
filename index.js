@@ -16,6 +16,17 @@ const pool = new Pool({
     "postgres://postgres:secret@localhost:5432/shortener",
 });
 
+const { createClient } = require("redis");
+
+const redis = createClient({
+  url: process.env.REDIS_URL || "redis://localhost:6379",
+  disableOfflineQueue: true,
+});
+redis.on("error", (err) => console.error("Redis error:", err.message));
+redis
+  .connect()
+  .catch((err) => console.error("Redis connect failed:", err.message));
+
 async function init() {
   try {
     await pool.query(`
@@ -62,13 +73,35 @@ app.post("/shorten", async (req, res) => {
 
 // READ
 app.get("/:code", async (req, res) => {
+  const code = req.params.code;
+  const key = `url:${code}`;
+
+  try {
+    const cached = await redis.get(key);
+    if (cached) {
+      res.set("X-Cache", "HIT");
+      return res.redirect(cached);
+    }
+  } catch (err) {
+    console.error("Cache read failed, falling back to DB:", err.message);
+  }
+
   const result = await pool.query("SELECT long_url FROM urls WHERE code = $1", [
-    req.params.code,
+    code,
   ]);
   if (result.rows.length === 0) {
     return res.status(404).send("Link not found");
   }
-  res.redirect(result.rows[0].long_url);
+  const longUrl = result.rows[0].long_url;
+
+  try {
+    await redis.set(key, longUrl, { EX: 3600 });
+  } catch (err) {
+    console.error("Cache write failed:", err.message);
+  }
+
+  res.set("X-Cache", "MISS");
+  res.redirect(longUrl);
 });
 
 const PORT = process.env.PORT || 3000;
