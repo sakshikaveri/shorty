@@ -1,26 +1,32 @@
 const express = require("express");
 const crypto = require("crypto");
-const Database = require("better-sqlite3");
+const { Pool } = require("pg");
 
 const app = express();
 app.use(express.json());
 
-const db = new Database("urls.db");
-db.exec(`
-  CREATE TABLE IF NOT EXISTS urls (
-    code TEXT PRIMARY KEY,
-    long_url TEXT NOT NULL
-  )
-`);
+const pool = new Pool({
+  connectionString:
+    process.env.DATABASE_URL ||
+    "postgres://postgres:secret@localhost:5432/shortener",
+});
 
-// WRITE: create a short link
-app.post("/shorten", (req, res) => {
+async function init() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS urls (
+      code TEXT PRIMARY KEY,
+      long_url TEXT NOT NULL
+    )
+  `);
+}
+
+// WRITE
+app.post("/shorten", async (req, res) => {
   const longUrl = req.body.url;
 
-  // 1. Validate input
   let parsed;
   try {
-    parsed = new URL(longUrl); // throws if it's not a real URL
+    parsed = new URL(longUrl);
   } catch {
     return res.status(400).json({ error: "Please send a valid url" });
   }
@@ -28,32 +34,35 @@ app.post("/shorten", (req, res) => {
     return res.status(400).json({ error: "Only http/https links allowed" });
   }
 
-  // 2. Insert, retrying if the random code collides
   for (let attempt = 0; attempt < 5; attempt++) {
-    const code = crypto.randomBytes(1).toString("base64url");
+    const code = crypto.randomBytes(4).toString("base64url");
     try {
-      db.prepare("INSERT INTO urls (code, long_url) VALUES (?, ?)").run(
+      await pool.query("INSERT INTO urls (code, long_url) VALUES ($1, $2)", [
         code,
         longUrl,
-      );
-      return res.json({ short_url: `http://localhost:3000/${code}` });
+      ]);
+      return res.json({
+        short_url: `${req.protocol}://${req.get("host")}/${code}`,
+      });
     } catch (err) {
-      if (err.code !== "SQLITE_CONSTRAINT_PRIMARYKEY") throw err; // real bug, don't hide it
-      // otherwise: collision, loop and try a new code
+      if (err.code !== "23505") throw err; // 23505 = Postgres "duplicate key"
     }
   }
   res.status(500).json({ error: "Could not generate a unique code" });
 });
 
-// READ: follow a short link
-app.get("/:code", (req, res) => {
-  const row = db
-    .prepare("SELECT long_url FROM urls WHERE code = ?")
-    .get(req.params.code);
-  if (!row) {
+// READ
+app.get("/:code", async (req, res) => {
+  const result = await pool.query("SELECT long_url FROM urls WHERE code = $1", [
+    req.params.code,
+  ]);
+  if (result.rows.length === 0) {
     return res.status(404).send("Link not found");
   }
-  res.redirect(row.long_url);
+  res.redirect(result.rows[0].long_url);
 });
 
-app.listen(3000, () => console.log("Running on http://localhost:3000"));
+const PORT = process.env.PORT || 3000;
+init().then(() => {
+  app.listen(PORT, () => console.log(`Running on http://localhost:${PORT}`));
+});
