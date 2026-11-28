@@ -16,12 +16,33 @@ db.exec(`
 // WRITE: create a short link
 app.post("/shorten", (req, res) => {
   const longUrl = req.body.url;
-  const code = crypto.randomBytes(4).toString("base64url");
-  db.prepare("INSERT INTO urls (code, long_url) VALUES (?, ?)").run(
-    code,
-    longUrl,
-  );
-  res.json({ short_url: `http://localhost:3000/${code}` });
+
+  // 1. Validate input
+  let parsed;
+  try {
+    parsed = new URL(longUrl); // throws if it's not a real URL
+  } catch {
+    return res.status(400).json({ error: "Please send a valid url" });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return res.status(400).json({ error: "Only http/https links allowed" });
+  }
+
+  // 2. Insert, retrying if the random code collides
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = crypto.randomBytes(1).toString("base64url");
+    try {
+      db.prepare("INSERT INTO urls (code, long_url) VALUES (?, ?)").run(
+        code,
+        longUrl,
+      );
+      return res.json({ short_url: `http://localhost:3000/${code}` });
+    } catch (err) {
+      if (err.code !== "SQLITE_CONSTRAINT_PRIMARYKEY") throw err; // real bug, don't hide it
+      // otherwise: collision, loop and try a new code
+    }
+  }
+  res.status(500).json({ error: "Could not generate a unique code" });
 });
 
 // READ: follow a short link
