@@ -1,32 +1,26 @@
-const express = require("express"); //loads the Express package. require means import this code.
-const app = express(); //creates your application. app is the object you attach routes to.
+const express = require("express");
+const crypto = require("crypto");
 
-/* 
-app.get("/" : is a route, when a GET request arrives at /, run the function.
-(req, res) => { ... } is an arrow function, a short way to write a function. Express calls it for you and hands in two things: req (the request: what the user sent) and res (the response: your tool for replying).
-*/
-app.get("/", (req, res) => {
-  res.send("Hello, world!");
-});
+const app = express();
+app.use(express.json());
 
-app.get("/about", (req, res) => {
-  res.send("Hello, This is the about Page!");
-});
+const links = {}; // our "database": { code: longUrl }
 
-app.get("/hello/:name", (req, res) => {
-  res.send("Hello " + req.params.name);
+// WRITE: create a short link
+app.post("/shorten", (req, res) => {
+  const longUrl = req.body.url;
+  const code = crypto.randomBytes(4).toString("base64url");
+  links[code] = longUrl;
+  res.json({ short_url: `http://localhost:3000/${code}` });
 });
 
-app.get("/data", (req, res) => {
-  res.json({ message: "hi", number: 42 });
+// READ: follow a short link
+app.get("/:code", (req, res) => {
+  const longUrl = links[req.params.code];
+  if (!longUrl) {
+    return res.status(404).send("Link not found");
+  }
+  res.redirect(longUrl);
 });
 
-app.get("/google", (req, res) => {
-  res.redirect("https://google.com");
-});
-/*
-app.listen(3000, ...) starts the server and makes it listen on port 3000. A port is like a door number on your computer. The function inside runs once when the server is ready.
-*/
-app.listen(3000, () => {
-  console.log("Server running on http://localhost:3000");
-});
+app.listen(3000, () => console.log("Running on http://localhost:3000"));
