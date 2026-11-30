@@ -27,12 +27,20 @@ redis
   .connect()
   .catch((err) => console.error("Redis connect failed:", err.message));
 
+function recordClick(code) {
+  // No await on purpose: we don't make the user wait for the queue
+  redis.lPush("click_events", code).catch((err) => {
+    console.error("Could not queue click:", err.message);
+  });
+}
+
 async function init() {
   try {
     await pool.query(`
       CREATE TABLE IF NOT EXISTS urls (
         code TEXT PRIMARY KEY,
-        long_url TEXT NOT NULL
+        long_url TEXT NOT NULL,
+        clicks INTEGER NOT NULL DEFAULT 0
       )
     `);
   } catch (err) {
@@ -71,7 +79,15 @@ app.post("/shorten", async (req, res) => {
   res.status(500).json({ error: "Could not generate a unique code" });
 });
 
-// READ
+app.get("/stats/:code", async (req, res) => {
+  const r = await pool.query(
+    "SELECT code, long_url, clicks FROM urls WHERE code = $1",
+    [req.params.code],
+  );
+  if (r.rows.length === 0) return res.status(404).json({ error: "Not found" });
+  res.json(r.rows[0]);
+});
+
 app.get("/:code", async (req, res) => {
   const code = req.params.code;
   const key = `url:${code}`;
@@ -79,6 +95,7 @@ app.get("/:code", async (req, res) => {
   try {
     const cached = await redis.get(key);
     if (cached) {
+      recordClick(code);
       res.set("X-Cache", "HIT");
       return res.redirect(cached);
     }
@@ -100,6 +117,7 @@ app.get("/:code", async (req, res) => {
     console.error("Cache write failed:", err.message);
   }
 
+  recordClick(code);
   res.set("X-Cache", "MISS");
   res.redirect(longUrl);
 });
