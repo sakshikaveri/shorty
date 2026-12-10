@@ -23,9 +23,6 @@ const redis = createClient({
   disableOfflineQueue: true,
 });
 redis.on("error", (err) => console.error("Redis error:", err.message));
-redis
-  .connect()
-  .catch((err) => console.error("Redis connect failed:", err.message));
 
 function recordClick(code) {
   // No await on purpose: we don't make the user wait for the queue
@@ -123,6 +120,18 @@ app.get("/:code", async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-init().then(() => {
-  app.listen(PORT, () => console.log(`Running on http://localhost:${PORT}`));
-});
+
+if (require.main === module) {
+  init()
+    .then(() => redis.connect())
+    .catch((err) => console.error("Redis connect failed:", err.message))
+    .finally(() => {
+      app.listen(PORT, () => console.log(`Running on http://localhost:${PORT}`));
+    });
+}
+
+module.exports = app;
+module.exports.app = app;
+module.exports.pool = pool;
+module.exports.redis = redis;
+module.exports.init = init;
