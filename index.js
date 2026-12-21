@@ -132,13 +132,120 @@ app.get("/:code", async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 
-if (require.main === module) {
-  init()
-    .then(() => redis.connect())
-    .catch((err) => console.error("Redis connect failed:", err.message))
-    .finally(() => {
-      app.listen(PORT, () => console.log(`Running on http://localhost:${PORT}`));
+function listenHttpServer(appInstance, port) {
+  return new Promise((resolve, reject) => {
+    let server;
+    const onError = (error) => {
+      server.removeListener("error", onError);
+      reject(error);
+    };
+    server = appInstance.listen(port, () => {
+      server.removeListener("error", onError);
+      resolve(server);
     });
+    server.once("error", onError);
+  });
+}
+
+function closeHttpServer(server) {
+  if (!server.listening) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
+}
+
+async function closeRedisClient(client) {
+  if (!client.isOpen) return;
+  try {
+    await client.quit();
+  } catch {
+    client.destroy();
+  }
+}
+
+async function startApi({
+  appInstance = app,
+  initializeDatabase = init,
+  redisClient = redis,
+  poolClient = pool,
+  port = PORT,
+  processObject = process,
+  listenServer = listenHttpServer,
+  logger = console,
+} = {}) {
+  let server;
+  let startupPromise;
+  let shutdownPromise;
+  let stopping = false;
+
+  function shutdown() {
+    stopping = true;
+    if (!shutdownPromise) {
+      shutdownPromise = (async () => {
+        if (startupPromise) await startupPromise.catch(() => {});
+
+        if (server) {
+          const currentServer = server;
+          server = undefined;
+          try {
+            await closeHttpServer(currentServer);
+          } catch (error) {
+            logger.error("HTTP server shutdown failed:", error);
+          }
+        }
+
+        const results = await Promise.allSettled([
+          closeRedisClient(redisClient),
+          poolClient.end(),
+        ]);
+        for (const result of results) {
+          if (result.status === "rejected") {
+            logger.error("API dependency shutdown failed:", result.reason);
+          }
+        }
+
+        processObject.removeListener("SIGTERM", onSignal);
+        processObject.removeListener("SIGINT", onSignal);
+      })();
+    }
+    return shutdownPromise;
+  }
+
+  const onSignal = () => {
+    void shutdown();
+  };
+  processObject.on("SIGTERM", onSignal);
+  processObject.on("SIGINT", onSignal);
+
+  startupPromise = (async () => {
+    if (stopping) return;
+    await initializeDatabase();
+    if (stopping) return;
+    await redisClient.connect();
+    if (stopping) return;
+    server = await listenServer(appInstance, port);
+    logger.log(`Running on http://localhost:${port}`);
+  })();
+
+  try {
+    await startupPromise;
+    return {
+      get server() {
+        return server;
+      },
+      shutdown,
+    };
+  } catch (error) {
+    await shutdown();
+    throw error;
+  }
+}
+
+if (require.main === module) {
+  startApi().catch((error) => {
+    console.error("API startup failed:", error);
+    process.exitCode = 1;
+  });
 }
 
 module.exports = app;
@@ -146,3 +253,4 @@ module.exports.app = app;
 module.exports.pool = pool;
 module.exports.redis = redis;
 module.exports.init = init;
+module.exports.startApi = startApi;
