@@ -18,6 +18,57 @@ User -> Nginx (:8080) -> app1 / app2 -> PostgreSQL
 - **Redis** caches code -> URL lookups (1 hour TTL) and also holds the click queue.
 - **worker** pulls click events off the queue and bumps the counter in Postgres.
 
+## Architecture
+
+The repository supports two deployment topologies: the local Docker Compose setup above and a deployed topology with a React frontend on Vercel and an Express API on Render.
+
+### Render and Vercel deployment
+
+```mermaid
+flowchart LR
+  User[Browser] --> Frontend[React + Vite frontend<br/>Hosted on Vercel]
+  Frontend -->|POST /api/shorten| Rewrite[Vercel rewrite<br/>/api/* -> Render /*]
+  Rewrite -->|Public HTTP requests| API
+
+  subgraph Render[Render Web Service container]
+    Supervisor[render-supervisor.js]
+    Supervisor --> API[Express API<br/>node index.js]
+    Supervisor --> Worker[Background worker<br/>node worker.js]
+  end
+
+  API -->|INSERT / SELECT| Postgres[(PostgreSQL<br/>URL records + click counts)]
+  API -->|GET / SET<br/>LPUSH click_events| Redis[(Redis / Valkey<br/>URL cache + click queue)]
+  Redis -->|BRPOP click_events| Worker
+  Worker -->|UPDATE click count| Postgres
+```
+
+- **React + Vite frontend:** The frontend is in `frontend/` and calls same-origin `/api/shorten` instead of hardcoding the Render API URL in the browser.
+- **Vercel rewrite:** `frontend/vercel.json` rewrites `/api/:path*` to `https://shorty-api-7mtm.onrender.com/:path*`, so the frontend can call `/api/shorten` and Vercel forwards it to the Express backend.
+- **Express API:** `index.js` creates short codes, stores URLs, serves redirects and statistics, caches redirect lookups, and queues click events. It is the only process that handles public HTTP requests.
+- **PostgreSQL:** The `urls` table stores the short `code`, original `long_url`, and an integer `clicks` value.
+- **Redis/Valkey:** Redis caches `url:<code>` lookups for one hour and stores click events in the `click_events` list.
+- **Background worker:** `worker.js` communicates with Redis and PostgreSQL internally. It polls `click_events` with `BRPOP` using a one-second timeout, then asynchronously increments the matching PostgreSQL row.
+- **Render process supervision:** `render-supervisor.js` starts the API and worker together inside the same Render Web Service container.
+
+### URL creation flow
+
+1. The user enters an HTTP or HTTPS URL in the React frontend.
+2. The frontend validates the protocol and sends `POST /api/shorten` with `{ "url": "..." }`.
+3. Vercel rewrites the request to the Render backend as `POST /shorten`.
+4. Express generates a random base64url code, retries after duplicate-key collisions, and inserts the code and original URL into PostgreSQL.
+5. Express returns `{ "short_url": "https://.../<code>" }` to the frontend.
+
+### URL redirection and click-tracking flow
+
+1. A request to `GET /<code>` first checks Redis for `url:<code>`.
+2. If Redis contains the original URL, the API redirects immediately and pushes the code onto `click_events`.
+3. If Redis misses or Redis returns an error, the API queries PostgreSQL for the original URL.
+4. On a successful database lookup, the API caches the URL in Redis for one hour and pushes the code onto `click_events`.
+5. The worker polls `click_events` with `BRPOP` using a one-second timeout. It removes a code and increments `clicks` for that code in PostgreSQL.
+6. `GET /stats/:code` reads `code`, `long_url`, and `clicks` directly from PostgreSQL, so click totals may briefly lag behind new redirects while the worker processes the queue.
+
+BRPOP removes an event before the PostgreSQL update. If the worker crashes between those operations, that click event can be lost.
+
 ## Running it
 
 You need Docker with Compose.
@@ -58,7 +109,7 @@ curl http://localhost:8080/stats/<code>
 
 ## Stuff I learned
 
-**Race condition on startup.** When both apps started at the same time they both ran `CREATE TABLE IF NOT EXISTS`, one of them crashed with a duplicate key error, and then Nginx failed too because it couldn't resolve the dead container. I fixed it by catching that specific error. Proper setups run migrations as a separate step.
+**Race condition on startup.** When both apps started at the same time they both ran `CREATE TABLE IF NOT EXISTS`, one of them crashed with a duplicate key error, and then Nginx failed too because it couldn't resolve the dead container. I fixed it by catching that specific error. The current application creates or verifies the `urls` table with `CREATE TABLE IF NOT EXISTS` during startup; this project does not yet have a separate migration system.
 
 **The cache didn't help here.** Looking up one row by primary key is already about as cheap as a query gets, and the VM's CPU was the real limit. A cache makes more sense for slow queries or a busy database. It also adds stale data problems, which is fine for links but not for something like an account balance.
 
