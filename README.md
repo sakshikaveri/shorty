@@ -1,125 +1,221 @@
-# URL Shortener
+# Shorty
 
-A URL shortener I built to learn how backend systems scale. I started with one Node process and kept adding pieces whenever I hit a real problem: a shared database, a load balancer, a cache, and a background worker for click counts.
+### A URL Shortener Built for Speed
 
-Built with Node.js, Express, PostgreSQL, Redis, Nginx and Docker Compose.
+[![Node.js](https://img.shields.io/badge/Node.js-20-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Express](https://img.shields.io/badge/Express-5-000000?logo=express&logoColor=white)](https://expressjs.com/)
+[![React](https://img.shields.io/badge/React-19-20232A?logo=react&logoColor=61DAFB)](https://react.dev/)
+[![Vite](https://img.shields.io/badge/Vite-646CFF?logo=vite&logoColor=white)](https://vite.dev/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Redis](https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white)](https://redis.io/)
+[![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-2088FF?logo=githubactions&logoColor=white)](https://github.com/features/actions)
+[![Vercel](https://img.shields.io/badge/Vercel-000000?logo=vercel&logoColor=white)](https://vercel.com/)
+[![Render](https://img.shields.io/badge/Render-46E3B7?logo=render&logoColor=white)](https://render.com/)
 
-## How it's laid out
+[Live demo](https://shorty-frontend-one.vercel.app) · [Source repository](https://github.com/sakshikaveri/shorty) · [Deployment guide](./DEPLOYMENT.md)
 
-```
-User -> Nginx (:8080) -> app1 / app2 -> PostgreSQL
-                              |
-                              +-> Redis (cache + click queue) -> worker -> PostgreSQL
-```
+Shorty converts long URLs into shareable short links, resolves redirects through a Redis-backed cache, and records redirect activity without putting database writes directly in the redirect hot path.
 
-- **Nginx** is the only thing exposed. It round-robins requests between the two app containers.
-- **app1 / app2** are identical Express servers. They keep no state, so either one can answer any request.
-- **PostgreSQL** stores the links. Data lives in a Docker volume so it survives restarts.
-- **Redis** caches code -> URL lookups (1 hour TTL) and also holds the click queue.
-- **worker** pulls click events off the queue and bumps the counter in Postgres.
+The implementation emphasizes clear service boundaries: persistent URL and click data in PostgreSQL, one-hour URL caching and a Redis click-event queue, and a background worker that updates analytics asynchronously.
+
+## 🎬 Project Demo
+
+![Shorty Demo](./assets/shorty-demo.gif)
 
 ## Architecture
 
-The repository supports two deployment topologies: the local Docker Compose setup above and a deployed topology with a React frontend on Vercel and an Express API on Render.
-
-### Render and Vercel deployment
-
 ```mermaid
 flowchart LR
-  User[Browser] --> Frontend[React + Vite frontend<br/>Hosted on Vercel]
-  Frontend -->|POST /api/shorten| Rewrite[Vercel rewrite<br/>/api/* -> Render /*]
-  Rewrite -->|Public HTTP requests| API
+  Browser[Browser] --> Frontend[React + Vite<br/>Vercel]
+  Frontend -->|/api/*| Rewrite[Vercel API rewrite]
+  Rewrite --> API[Express API<br/>node index.js]
 
-  subgraph Render[Render Web Service container]
+  subgraph Render[Render Web Service]
     Supervisor[render-supervisor.js]
-    Supervisor --> API[Express API<br/>node index.js]
+    Supervisor --> API
     Supervisor --> Worker[Background worker<br/>node worker.js]
   end
 
-  API -->|INSERT / SELECT| Postgres[(PostgreSQL<br/>URL records + click counts)]
-  API -->|GET / SET<br/>LPUSH click_events| Redis[(Redis / Valkey<br/>URL cache + click queue)]
+  API -->|INSERT / SELECT| PostgreSQL[(PostgreSQL<br/>URL records + clicks)]
+  API -->|GET / SET cache<br/>LPUSH click_events| Redis[(Redis / Valkey<br/>URL cache + click queue)]
   Redis -->|BRPOP click_events| Worker
-  Worker -->|UPDATE click count| Postgres
+  Worker -->|UPDATE clicks| PostgreSQL
 ```
 
-- **React + Vite frontend:** The frontend is in `frontend/` and calls same-origin `/api/shorten` instead of hardcoding the Render API URL in the browser.
-- **Vercel rewrite:** `frontend/vercel.json` rewrites `/api/:path*` to `https://shorty-api-7mtm.onrender.com/:path*`, so the frontend can call `/api/shorten` and Vercel forwards it to the Express backend.
-- **Express API:** `index.js` creates short codes, stores URLs, serves redirects and statistics, caches redirect lookups, and queues click events. It is the only process that handles public HTTP requests.
-- **PostgreSQL:** The `urls` table stores the short `code`, original `long_url`, and an integer `clicks` value.
-- **Redis/Valkey:** Redis caches `url:<code>` lookups for one hour and stores click events in the `click_events` list.
-- **Background worker:** `worker.js` communicates with Redis and PostgreSQL internally. It polls `click_events` with `BRPOP` using a one-second timeout, then asynchronously increments the matching PostgreSQL row.
-- **Render process supervision:** `render-supervisor.js` starts the API and worker together inside the same Render Web Service container.
+### URL redirection
 
-### URL creation flow
+1. The client requests `GET /<code>`.
+2. The Express API checks `url:<code>` in Redis.
+3. On a hit, it returns the cached redirect immediately.
+4. On a miss or Redis read failure, it fetches `long_url` from PostgreSQL.
+5. A successful database lookup is cached in Redis with an EX value of 3600 seconds.
 
-1. The user enters an HTTP or HTTPS URL in the React frontend.
-2. The frontend validates the protocol and sends `POST /api/shorten` with `{ "url": "..." }`.
-3. Vercel rewrites the request to the Render backend as `POST /shorten`.
-4. Express generates a random base64url code, retries after duplicate-key collisions, and inserts the code and original URL into PostgreSQL.
-5. Express returns `{ "short_url": "https://.../<code>" }` to the frontend.
+### Click analytics
 
-### URL redirection and click-tracking flow
+1. A cache hit or database-backed redirect queues the short code in Redis under `click_events`.
+2. The background worker consumes the queue with `BRPOP` and increments the matching PostgreSQL `clicks` value.
+3. The `/stats/:code` endpoint reads the current persisted record directly from PostgreSQL.
 
-1. A request to `GET /<code>` first checks Redis for `url:<code>`.
-2. If Redis contains the original URL, the API redirects immediately and pushes the code onto `click_events`.
-3. If Redis misses or Redis returns an error, the API queries PostgreSQL for the original URL.
-4. On a successful database lookup, the API caches the URL in Redis for one hour and pushes the code onto `click_events`.
-5. The worker polls `click_events` with `BRPOP` using a one-second timeout. It removes a code and increments `clicks` for that code in PostgreSQL.
-6. `GET /stats/:code` reads `code`, `long_url`, and `clicks` directly from PostgreSQL, so click totals may briefly lag behind new redirects while the worker processes the queue.
+This keeps redirect handling responsive while accepting that click totals may briefly lag behind redirects.
 
-BRPOP removes an event before the PostgreSQL update. If the worker crashes between those operations, that click event can be lost.
+### Local Docker topology
 
-## Running it
+```mermaid
+flowchart LR
+  Client[Client :8080] --> Nginx[Nginx]
+  Nginx --> App1[Express app1]
+  Nginx --> App2[Express app2]
+  App1 --> PostgreSQL[PostgreSQL]
+  App2 --> PostgreSQL
+  App1 --> Redis[Redis]
+  App2 --> Redis
+  Redis --> Worker[Worker]
+  Worker --> PostgreSQL
+```
 
-You need Docker with Compose.
+Nginx and two Express containers are part of the local Docker Compose setup. The documented deployed Render topology uses a single Render Web Service container supervised by `render-supervisor.js`.
+
+## Engineering Highlights
+
+- **Redis cache:** Redirect mappings are cached under `url:<code>` for one hour, reducing PostgreSQL reads for repeated redirects.
+- **Asynchronous analytics:** Redirect requests enqueue a short code; the worker performs the PostgreSQL click update outside the redirect request path.
+- **Separated concerns:** Redirect resolution and persistent statistics are kept apart, with Redis as the queue and cache boundary.
+- **Persistent data:** PostgreSQL stores the short code, original URL and click count in the `urls` table.
+- **Dependency health:** `GET /health` executes `SELECT 1` and `redis.ping()` and returns 503 if either dependency is unavailable.
+- **Process supervision:** The Render supervisor starts the API and worker together, forwards termination signals, and stops the container when a child exits unexpectedly.
+- **Docker deployment:** The Dockerfile provides a repeatable Node 20 Alpine image while local Compose retains separate app containers and Nginx.
+- **CI/CD:** GitHub Actions runs tests and, for pushes to `main`, publishes lowercased GHCR images tagged with the commit SHA and `latest`.
+
+## Tech Stack
+
+| Area | Technologies |
+| --- | --- |
+| Frontend | React 19, Vite, plain CSS |
+| Backend | Node.js 20, Express 5 |
+| Database | PostgreSQL 16 |
+| Cache and queue | Redis 7, Redis lists |
+| Local infrastructure | Docker, Docker Compose, Nginx |
+| Deployment | Vercel, Render, GitHub Container Registry |
+| Testing and CI/CD | Jest, Supertest, GitHub Actions |
+
+## Features
+
+- Create HTTP or HTTPS short links.
+- Generate random base64url short codes with duplicate-key retry handling.
+- Redirect through Redis cache or PostgreSQL fallback.
+- Queue and process click events asynchronously.
+- Retrieve URL and click statistics through the API.
+- Check PostgreSQL and Redis availability through a health endpoint.
+- Run two Express containers behind Nginx locally for the Compose topology.
+- Build and publish versioned Docker images from `main` through GitHub Actions.
+
+## Local Setup
+
+### Prerequisites
+
+- Node.js 20
+- npm
+- Docker with Docker Compose
+- PostgreSQL and Redis only if running the backend outside Compose
+
+### Run the full local stack
 
 ```bash
+git clone https://github.com/sakshikaveri/shorty.git
+cd shorty
+npm ci
 docker compose up --build
 ```
 
-Then it's at http://localhost:8080.
+The local application is available at `http://localhost:8080`.
+
+The Compose stack provides PostgreSQL, Redis, `app1`, `app2`, `worker`, and Nginx. It configures test-independent runtime URLs inside Compose; do not add real secrets to the repository.
+
+### Run the frontend separately
 
 ```bash
-# make a short link
-curl -X POST http://localhost:8080/shorten \
-  -H "Content-Type: application/json" \
-  -d '{"url":"https://example.com"}'
-
-# follow it (look at the X-Served-By and X-Cache headers)
-curl -i http://localhost:8080/<code>
-
-# click count
-curl http://localhost:8080/stats/<code>
+cd frontend
+npm install
+npm run dev
 ```
 
-## Things I did on purpose
+Vite proxies `/api/*` to the deployed Render backend. The local proxy target is configured in `frontend/vite.config.js`.
 
-- Only http/https URLs are accepted, so something like `javascript:` can't be used as a redirect.
-- All SQL uses placeholders instead of string building.
-- If a random code collides with an existing one, the insert is retried with a new code (max 5 tries). Only the duplicate-key error is caught, anything else still fails loudly.
-- Every Redis call is wrapped so that if Redis is down the app just falls back to Postgres. Slower, but not broken.
-- Containers restart automatically, and the apps wait for the database healthcheck before starting.
+### Run backend tests
 
-## What I tried breaking
+The Jest suite refuses to run unless `DATABASE_URL` ends in `_test`.
 
-- Stopped app1 while sending requests: Nginx sent everything to app2, no failures.
-- Stopped Redis: redirects still worked through the database, and the apps picked Redis back up when it returned.
-- Took the whole stack down and back up: links were still there because of the volume.
-- Ran ApacheBench with and without the cache. At 20 concurrent connections I got about 767 req/s without Redis and 663 with it. At 200 connections it was 597 vs 624. Basically no difference.
+```bash
+DATABASE_URL="postgresql://<user>:<password>@<host>:5432/shortener_test" \
+REDIS_URL="redis://<host>:6379" \
+npm test -- --runInBand
+```
 
-## Stuff I learned
+GitHub Actions provides the test database and Redis through service containers and supplies the test URLs in `.github/workflows/tests.yml`.
 
-**Race condition on startup.** When both apps started at the same time they both ran `CREATE TABLE IF NOT EXISTS`, one of them crashed with a duplicate key error, and then Nginx failed too because it couldn't resolve the dead container. I fixed it by catching that specific error. The current application creates or verifies the `urls` table with `CREATE TABLE IF NOT EXISTS` during startup; this project does not yet have a separate migration system.
+## Deployment
 
-**The cache didn't help here.** Looking up one row by primary key is already about as cheap as a query gets, and the VM's CPU was the real limit. A cache makes more sense for slow queries or a busy database. It also adds stale data problems, which is fine for links but not for something like an account balance.
+The deployed system uses:
 
-**Click counting with a queue.** Updating the counter on every redirect would put a database write in the hot path. Instead the app pushes the code onto a Redis list and redirects right away, and the worker updates Postgres in the background. The trade-off is that counts can lag behind, and an event can be lost if the worker dies mid-job. That's fine for click stats but not for anything like payments.
+- Vercel for the React frontend.
+- Render for the Dockerized Express API and worker supervisor container.
+- Render PostgreSQL for persistent URL and click data.
+- Render Key Value for Redis-compatible caching and click events.
+- GitHub Actions and GHCR for testing and image publication.
 
-## Ideas for later
+The Vercel project uses `frontend/` as its root directory and rewrites `/api/:path*` to the Render backend. Full configuration and verification details are in [DEPLOYMENT.md](./DEPLOYMENT.md).
 
-- Read replicas for Postgres
-- Prometheus + Grafana for metrics
-- Real migrations instead of creating tables on startup
-- A queue library with retries (BullMQ)
-- More than one load balancer, since a single Nginx is its own single point of failure
-- Move the DB password out of docker-compose.yml into a `.env` file
+## API
+
+| Method | Endpoint | Purpose | Parameters |
+| --- | --- | --- | --- |
+| `GET` | `/health` | Check PostgreSQL and Redis | None |
+| `POST` | `/shorten` | Create a short URL | JSON body: `{"url":"https://example.com"}` |
+| `GET` | `/stats/:code` | Read URL and click statistics | Path parameter: `code` |
+| `GET` | `/:code` | Resolve and redirect to the original URL | Path parameter: `code` |
+
+`POST /shorten` success response:
+
+```json
+{
+  "short_url": "https://<render-host>/<code>"
+}
+```
+
+Unknown or missing links use the status codes and plain JSON behavior implemented in `index.js`.
+
+## Engineering Notes
+
+The original Docker Compose design preserved useful operational properties: app containers share PostgreSQL and Redis, Nginx distributes redirects between them, and Redis cache misses can fall back to PostgreSQL. The Render topology adds process supervision because the API and worker run in one container.
+
+The current queue implementation uses `BRPOP`, which removes an event before its PostgreSQL update. A worker crash between those operations can lose a click event. The project has safeguards for graceful shutdown, but not transactional queue acknowledgment or retry delivery yet.
+
+## Future Improvements
+
+- Add acknowledgment, requeue, or retry handling for click events.
+- Improve worker crash recovery and queue observability.
+- Add rate limiting for link creation and redirect endpoints.
+- Add optional link expiration and URL lifecycle management.
+- Add authentication and user-specific URL management.
+- Add richer click analytics with timestamps and aggregation.
+- Add database migration tooling instead of startup table creation.
+
+## Repository Layout
+
+```text
+.
+├── frontend/                 # React + Vite application
+├── index.js                  # Express API
+├── worker.js                 # Redis click-event worker
+├── render-supervisor.js      # Combined Render process supervisor
+├── Dockerfile                # Node API container image
+├── docker-compose.yml        # Local app, database, Redis and Nginx topology
+├── nginx.conf                # Local reverse-proxy configuration
+├── index.test.js             # URL shortener integration tests
+├── index.lifecycle.test.js   # API lifecycle tests
+├── worker.lifecycle.test.js  # Worker lifecycle tests
+├── render-supervisor.test.js # Supervisor tests
+├── health.test.js            # Isolated health endpoint tests
+├── DEPLOYMENT.md             # Detailed deployment guide
+└── assets/                   # Public README media
